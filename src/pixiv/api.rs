@@ -75,7 +75,6 @@ pub struct PixivApi {
 impl PixivApi {
     pub fn new(config: PixivApiConfig) -> Self {
         let auth = PixivAuth::new(PixivAuthConfig {
-            target_ip: config.target_ip.clone(),
             language: config.language.clone(),
             device_name: config.device_name.clone(),
             accept_invalid_certs: config.accept_invalid_certs,

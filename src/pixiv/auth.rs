@@ -1,4 +1,3 @@
-use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -18,7 +17,6 @@ const RANDOM_KEY_SET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PixivAuthConfig {
-    pub target_ip: String,
     pub language: String,
     pub device_name: String,
     pub accept_invalid_certs: bool,
@@ -26,9 +24,8 @@ pub struct PixivAuthConfig {
 }
 
 impl PixivAuthConfig {
-    pub fn new(target_ip: String, language: String, device_name: String) -> Self {
+    pub fn new(language: String, device_name: String) -> Self {
         Self {
-            target_ip,
             language,
             device_name,
             accept_invalid_certs: false,
@@ -60,8 +57,8 @@ impl PixivAuth {
         }
     }
 
-    pub fn from_parts(target_ip: String, language: String, device_name: String) -> Self {
-        Self::new(PixivAuthConfig::new(target_ip, language, device_name))
+    pub fn from_parts(language: String, device_name: String) -> Self {
+        Self::new(PixivAuthConfig::new(language, device_name))
     }
 
     pub fn set_proxy(&mut self, proxy: String) {
@@ -155,10 +152,6 @@ impl PixivAuth {
             .connect_timeout(Duration::from_secs(6))
             .timeout(Duration::from_secs(6))
             .danger_accept_invalid_certs(self.config.accept_invalid_certs);
-
-        if let Ok(ip) = self.config.target_ip.parse::<IpAddr>() {
-            builder = builder.resolve(OAUTH_HOST, SocketAddr::new(ip, 443));
-        }
 
         if let Some(proxy) = &self.config.proxy {
             builder = builder.proxy(Proxy::all(proxy)?);
