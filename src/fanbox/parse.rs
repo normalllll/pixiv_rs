@@ -270,14 +270,27 @@ pub(super) fn plan(v: &Value) -> FanboxPlan {
         cover_url: optional(v, "coverImageUrl"),
     }
 }
-pub(super) fn tag(v: &Value) -> FanboxTag {
-    FanboxTag {
-        name: v
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| optional(v, "tag").unwrap_or_else(|| string(v, "name"))),
+/// A tag given as a bare string or an object: the search names it `value`,
+/// other answers `tag` or `name`.
+fn tag(v: &Value) -> Option<FanboxTag> {
+    let name = v.as_str().map(str::to_owned).or_else(|| {
+        ["value", "tag", "name"]
+            .iter()
+            .find_map(|key| optional(v, key))
+    })?;
+    (!name.trim().is_empty()).then(|| FanboxTag {
+        name,
         count: v["count"].as_u64(),
+    })
+}
+/// The named tags of [list]; a list whose entries all lack a name is an answer
+/// of an unknown shape, not an empty one.
+pub(super) fn tags(list: &[Value]) -> Result<Vec<FanboxTag>, PixivError> {
+    let tags: Vec<_> = list.iter().filter_map(tag).collect();
+    if tags.is_empty() && !list.is_empty() {
+        return Err(malformed());
     }
+    Ok(tags)
 }
 pub(super) fn comment(v: &Value) -> FanboxComment {
     FanboxComment {

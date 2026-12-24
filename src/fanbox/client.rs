@@ -187,14 +187,11 @@ impl FanboxApi {
         let body = self
             .get("tag.getFeatured", vec![("creatorId", creator_id)])
             .await?;
-        Ok(items(&body, &["featuredTags", "tags"])?
-            .iter()
-            .map(tag)
-            .collect())
+        tags(items(&body, &["featuredTags", "tags"])?)
     }
     pub async fn search_tags(&self, keyword: String) -> Result<Vec<FanboxTag>, PixivError> {
         let body = self.get("tag.search", vec![("q", keyword)]).await?;
-        Ok(items(&body, &["tags"])?.iter().map(tag).collect())
+        tags(items(&body, &["tags"])?)
     }
     pub async fn get_comments(&self, post_id: String) -> Result<FanboxCommentPage, PixivError> {
         comments(
@@ -421,8 +418,60 @@ fn check_status(status: u16) -> Result<(), PixivError> {
         Err(PixivError::http_status(status, String::new()))
     }
 }
+/// The body of the error for a request FANBOX refuses because of the
+/// environment it comes from (its network, for one), with a page saying so.
+/// An API denial of the account carries an empty body instead.
+pub(super) const FANBOX_ENVIRONMENT_BLOCKED: &str = "fanbox_environment_blocked";
+/// The body of the error for a request FANBOX refuses until the session has
+/// registered a key in a browser. It says nothing about what the account may
+/// see.
+pub(super) const FANBOX_SESSION_KEY_REQUIRED: &str = "fanbox_session_key_required";
+
+/// Which of the above a refusal is; empty for a denial of the account and for
+/// what is not known.
+pub(super) fn refusal_reason(status: u16, content_type: &str, body: &str) -> &'static str {
+    if status != 403 {
+        return "";
+    }
+    let content_type = content_type.trim_start().to_ascii_lowercase();
+    // The page for a blocked environment names its script after the block.
+    if content_type.starts_with("text/html") && body.contains("block_ip") {
+        return FANBOX_ENVIRONMENT_BLOCKED;
+    }
+    let key_required = content_type.starts_with("application/json")
+        && serde_json::from_str::<Value>(body)
+            .is_ok_and(|body| body["error"] == "pop_key_registration_required");
+    if key_required {
+        return FANBOX_SESSION_KEY_REQUIRED;
+    }
+    ""
+}
+/// The error of a response that is not a success.
+async fn refusal(mut response: reqwest::Response) -> PixivError {
+    const LIMIT: usize = 1024 * 1024;
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let mut bytes = Vec::new();
+    if status == 403 {
+        while let Ok(Some(chunk)) = response.chunk().await {
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() > LIMIT {
+                break;
+            }
+        }
+    }
+    let reason = refusal_reason(status, &content_type, &String::from_utf8_lossy(&bytes));
+    PixivError::http_status(status, reason.to_owned())
+}
 async fn read_response(mut response: reqwest::Response) -> Result<String, PixivError> {
-    check_status(response.status().as_u16())?;
+    if !response.status().is_success() {
+        return Err(refusal(response).await);
+    }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(network)? {
         if bytes.len() + chunk.len() > 16 * 1024 * 1024 {

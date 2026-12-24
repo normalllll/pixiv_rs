@@ -1,3 +1,4 @@
+use super::client::{FANBOX_ENVIRONMENT_BLOCKED, FANBOX_SESSION_KEY_REQUIRED, refusal_reason};
 use super::*;
 use serde_json::json;
 
@@ -72,6 +73,54 @@ fn all_media_body_formats_are_retained() {
     assert!(
         matches!(&entry.blocks[0],FanboxBlock::Embed{url:Some(_),html:Some(html)} if !html.contains("script") && html.contains("Entry"))
     );
+}
+
+#[test]
+fn tags_are_named_in_every_shape() {
+    let tags = super::parse::tags(&[
+        json!({"value":"日記","count":47704}),
+        json!({"value":"日記・雑記","count":0}),
+        json!({"tag":"イラスト","count":3}),
+        json!({"name":"legacy"}),
+        json!("bare"),
+        json!({"count":9}),
+        json!({"value":"  "}),
+    ])
+    .unwrap();
+    let found: Vec<_> = tags.iter().map(|t| (t.name.as_str(), t.count)).collect();
+    assert_eq!(
+        found,
+        [
+            ("日記", Some(47704)),
+            ("日記・雑記", Some(0)),
+            ("イラスト", Some(3)),
+            ("legacy", None),
+            ("bare", None),
+        ]
+    );
+    assert!(super::parse::tags(&[]).unwrap().is_empty());
+    assert!(super::parse::tags(&[json!({"label":"unknown","count":1})]).is_err());
+}
+
+#[test]
+fn refusals_that_are_not_account_denials_are_told_apart() {
+    let page = "<html><title>FANBOX</title><script>//# sourceMappingURL=block_ip.c5b59456.js.map</script></html>";
+    let html = "text/html; charset=UTF-8";
+    let json = "application/json; charset=utf-8";
+    let key = r#"{"error":"pop_key_registration_required","body":{"redirectTo":"https://www.fanbox.cc/pop"}}"#;
+    let denial = r#"{"error":"general_error"}"#;
+    for (status, content_type, body, reason) in [
+        (403, html, page, FANBOX_ENVIRONMENT_BLOCKED),
+        (403, json, key, FANBOX_SESSION_KEY_REQUIRED),
+        (403, json, denial, ""),
+        (403, json, "", ""),
+        (403, html, "<html><title>Forbidden</title></html>", ""),
+        (401, html, page, ""),
+        (503, html, page, ""),
+        (401, json, key, ""),
+    ] {
+        assert_eq!(refusal_reason(status, content_type, body), reason);
+    }
 }
 
 #[test]
