@@ -2,16 +2,32 @@ use super::{parse::*, *};
 use crate::{PixivError, PixivErrorKind};
 use reqwest::{Client, Method, Url};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, PoisonError, RwLock},
+    time::Duration,
+};
 use tokio::sync::Mutex;
 
-/// One immutable session per client; create a new client when switching accounts.
+const API_ORIGIN: &str = "https://api.fanbox.cc";
+const PAGE_ORIGIN: &str = "https://www.fanbox.cc";
+
+/// One account per client; create a new client when switching accounts.
 #[derive(Clone)]
 pub struct FanboxApi {
     client: Client,
-    session: String,
+    session: Arc<RwLock<String>>,
     language: String,
+    accept_invalid_certs: bool,
     csrf: Arc<Mutex<Option<String>>>,
+    api_origin: String,
+    page_origin: String,
+}
+
+/// What FANBOX's page says of the session that asked for it.
+pub(super) struct SessionPage {
+    pub csrf: String,
+    /// None for a guest.
+    pub account: Option<FanboxAccount>,
 }
 
 impl FanboxApi {
@@ -33,10 +49,51 @@ impl FanboxApi {
         }
         Ok(Self {
             client: builder.build()?,
-            session,
+            session: Arc::new(RwLock::new(session)),
             language,
+            accept_invalid_certs,
             csrf: Arc::new(Mutex::new(None)),
+            api_origin: API_ORIGIN.into(),
+            page_origin: PAGE_ORIGIN.into(),
         })
+    }
+    /// A client of a FANBOX that listens at `origin`.
+    #[cfg(test)]
+    pub(super) fn at(session: &str, origin: &str, accept_invalid_certs: bool) -> Self {
+        let mut api = Self::new(session.into(), None, "en".into(), accept_invalid_certs).unwrap();
+        api.client = crate::http::client_builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        api.api_origin = origin.into();
+        api.page_origin = origin.into();
+        api
+    }
+    pub(super) fn session(&self) -> String {
+        self.session
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+    pub(super) fn accepts_invalid_certs(&self) -> bool {
+        self.accept_invalid_certs
+    }
+    /// Goes on as `session`, which FANBOX replaced this client's session
+    /// with. It must belong to the same account.
+    pub async fn use_session(&self, session: String) -> Result<(), PixivError> {
+        let session = normalize_session(&session)?;
+        let mut csrf = self.csrf.lock().await;
+        *self.session.write().unwrap_or_else(PoisonError::into_inner) = session;
+        *csrf = None;
+        Ok(())
+    }
+    /// The account this session belongs to, asked from FANBOX itself.
+    pub async fn get_account(&self) -> Result<FanboxAccount, PixivError> {
+        self.session_page(&mut self.session())
+            .await?
+            .account
+            .ok_or_else(|| PixivError::http_status(401, String::new()))
     }
     pub async fn validate_session(&self) -> Result<(), PixivError> {
         self.get_creators(FanboxCreatorList::Following)
@@ -287,22 +344,54 @@ impl FanboxApi {
     }
     pub(crate) async fn refresh_csrf_token(&self) -> Result<(), PixivError> {
         let mut guard = self.csrf.lock().await;
+        *guard = Some(self.session_page(&mut self.session()).await?.csrf);
+        Ok(())
+    }
+    /// Reads FANBOX's page as `session`, which becomes the one FANBOX
+    /// replaces it with, if it does.
+    pub(super) async fn session_page(
+        &self,
+        session: &mut String,
+    ) -> Result<SessionPage, PixivError> {
         let response = self
-            .auth(self.client.get("https://www.fanbox.cc/"))
+            .auth_as(self.client.get(format!("{}/", self.page_origin)), session)
             .send()
             .await
             .map_err(network)?;
-        let html = read_response(response).await?;
-        let document = scraper::Html::parse_document(&html);
-        let selector = scraper::Selector::parse("meta[name='metadata']").expect("static selector");
-        let content = document
-            .select(&selector)
-            .next()
-            .and_then(|e| e.attr("content"))
-            .ok_or_else(malformed)?;
-        let metadata: Value = serde_json::from_str(content).map_err(|_| malformed())?;
-        *guard = Some(optional(&metadata, "csrfToken").ok_or_else(malformed)?);
-        Ok(())
+        let replaced = replacement(&response);
+        let page = session_page(&read_response(response).await?)?;
+        // A guest's cookie never takes the place of an account's.
+        if let Some(replaced) = replaced.filter(|_| page.account.is_some()) {
+            *session = replaced;
+        }
+        Ok(page)
+    }
+    /// Sends one request of the session key exchange as `session`, which
+    /// becomes the one FANBOX replaces it with, if it does.
+    pub(super) async fn session_post(
+        &self,
+        endpoint: &str,
+        body: Value,
+        csrf: &str,
+        session: &mut String,
+    ) -> Result<Value, PixivError> {
+        let request = self
+            .client
+            .post(format!("{}/{endpoint}", self.api_origin))
+            .timeout(Duration::from_secs(30))
+            .header("x-csrf-token", csrf)
+            .json(&body);
+        let response = self
+            .auth_as(request, session)
+            .send()
+            .await
+            .map_err(network)?;
+        let replaced = replacement(&response);
+        let value = response_body(&read_response(response).await?)?;
+        if let Some(replaced) = replaced {
+            *session = replaced;
+        }
+        Ok(value)
     }
     /// Download only FANBOX/Pixiv media; credentials never follow redirects to another host.
     pub async fn get_media_bytes(&self, url: String) -> Result<Vec<u8>, PixivError> {
@@ -331,14 +420,17 @@ impl FanboxApi {
         Ok(bytes)
     }
     fn auth(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        self.auth_as(request, &self.session())
+    }
+    fn auth_as(&self, request: reqwest::RequestBuilder, session: &str) -> reqwest::RequestBuilder {
         request
-            .header("Cookie", format!("FANBOXSESSID={}", self.session))
+            .header("Cookie", format!("FANBOXSESSID={session}"))
             .header("Origin", "https://www.fanbox.cc")
             .header("Referer", "https://www.fanbox.cc/")
             .header("Accept-Language", &self.language)
     }
     async fn get(&self, endpoint: &str, query: Vec<(&str, String)>) -> Result<Value, PixivError> {
-        let mut url = Url::parse(&format!("https://api.fanbox.cc/{endpoint}"))?;
+        let mut url = Url::parse(&format!("{}/{endpoint}", self.api_origin))?;
         url.query_pairs_mut().extend_pairs(query);
         self.request(Method::GET, url, None).await
     }
@@ -348,7 +440,7 @@ impl FanboxApi {
         }
         self.request(
             Method::POST,
-            Url::parse(&format!("https://api.fanbox.cc/{endpoint}"))?,
+            Url::parse(&format!("{}/{endpoint}", self.api_origin))?,
             Some(body),
         )
         .await
@@ -371,16 +463,51 @@ impl FanboxApi {
             request = request.header("x-csrf-token", token).json(&body);
         }
         let response = request.send().await.map_err(network)?;
-        let text = read_response(response).await?;
-        let value: Value = serde_json::from_str(&text).map_err(|_| malformed())?;
-        if value
-            .get("error")
-            .is_some_and(|e| !e.is_null() && e != &Value::Bool(false))
-        {
-            return Err(invalid("FANBOX rejected the request"));
-        }
-        value.get("body").cloned().ok_or_else(malformed)
+        response_body(&read_response(response).await?)
     }
+}
+fn response_body(text: &str) -> Result<Value, PixivError> {
+    let value: Value = serde_json::from_str(text).map_err(|_| malformed())?;
+    if value
+        .get("error")
+        .is_some_and(|e| !e.is_null() && e != &Value::Bool(false))
+    {
+        return Err(invalid("FANBOX rejected the request"));
+    }
+    value.get("body").cloned().ok_or_else(malformed)
+}
+/// The session `response` replaces the one that asked with, if it does.
+fn replacement(response: &reqwest::Response) -> Option<String> {
+    response
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(super::session_key::replaced_session)
+        .next_back()
+}
+fn session_page(html: &str) -> Result<SessionPage, PixivError> {
+    let document = scraper::Html::parse_document(html);
+    let selector = scraper::Selector::parse("meta[name='metadata']").expect("static selector");
+    let content = document
+        .select(&selector)
+        .next()
+        .and_then(|e| e.attr("content"))
+        .ok_or_else(malformed)?;
+    let metadata: Value = serde_json::from_str(content).map_err(|_| malformed())?;
+    let user = &metadata["context"]["user"];
+    let user_id = match &user["userId"] {
+        Value::String(id) => id.clone(),
+        Value::Number(id) => id.to_string(),
+        _ => String::new(),
+    };
+    Ok(SessionPage {
+        csrf: optional(&metadata, "csrfToken").ok_or_else(malformed)?,
+        account: (!user_id.is_empty() && user_id != "0").then(|| FanboxAccount {
+            user_id,
+            name: optional(user, "name").unwrap_or_default(),
+        }),
+    })
 }
 fn comments(body: &Value) -> Result<FanboxCommentPage, PixivError> {
     let list = &body["commentList"];
@@ -402,7 +529,7 @@ fn notices(body: &Value) -> Result<FanboxNoticePage, PixivError> {
         next_url: optional(body, "nextUrl"),
     })
 }
-fn invalid(message: &str) -> PixivError {
+pub(super) fn invalid(message: &str) -> PixivError {
     PixivError::new(PixivErrorKind::InvalidEndpoint, message.into())
 }
 fn network(_: reqwest::Error) -> PixivError {
@@ -423,9 +550,11 @@ fn check_status(status: u16) -> Result<(), PixivError> {
 /// An API denial of the account carries an empty body instead.
 pub(super) const FANBOX_ENVIRONMENT_BLOCKED: &str = "fanbox_environment_blocked";
 /// The body of the error for a request FANBOX refuses until the session has
-/// registered a key in a browser. It says nothing about what the account may
-/// see.
+/// registered a key. It says nothing about what the account may see.
 pub(super) const FANBOX_SESSION_KEY_REQUIRED: &str = "fanbox_session_key_required";
+/// The body of the error for a request FANBOX refuses until the session proves
+/// again that it holds the key it registered, here or in a browser.
+pub(super) const FANBOX_SESSION_PROOF_REQUIRED: &str = "fanbox_session_proof_required";
 
 /// Which of the above a refusal is; empty for a denial of the account and for
 /// what is not known.
@@ -438,13 +567,18 @@ pub(super) fn refusal_reason(status: u16, content_type: &str, body: &str) -> &'s
     if content_type.starts_with("text/html") && body.contains("block_ip") {
         return FANBOX_ENVIRONMENT_BLOCKED;
     }
-    let key_required = content_type.starts_with("application/json")
-        && serde_json::from_str::<Value>(body)
-            .is_ok_and(|body| body["error"] == "pop_key_registration_required");
-    if key_required {
-        return FANBOX_SESSION_KEY_REQUIRED;
+    if !content_type.starts_with("application/json") {
+        return "";
     }
-    ""
+    match serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|body| body["error"].as_str().map(str::to_owned))
+        .as_deref()
+    {
+        Some("pop_key_registration_required") => FANBOX_SESSION_KEY_REQUIRED,
+        Some("pop_signature_required") => FANBOX_SESSION_PROOF_REQUIRED,
+        _ => "",
+    }
 }
 /// The error of a response that is not a success.
 async fn refusal(mut response: reqwest::Response) -> PixivError {

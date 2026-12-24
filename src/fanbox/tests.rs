@@ -1,4 +1,7 @@
-use super::client::{FANBOX_ENVIRONMENT_BLOCKED, FANBOX_SESSION_KEY_REQUIRED, refusal_reason};
+use super::client::{
+    FANBOX_ENVIRONMENT_BLOCKED, FANBOX_SESSION_KEY_REQUIRED, FANBOX_SESSION_PROOF_REQUIRED,
+    refusal_reason,
+};
 use super::*;
 use serde_json::json;
 
@@ -108,10 +111,12 @@ fn refusals_that_are_not_account_denials_are_told_apart() {
     let html = "text/html; charset=UTF-8";
     let json = "application/json; charset=utf-8";
     let key = r#"{"error":"pop_key_registration_required","body":{"redirectTo":"https://www.fanbox.cc/pop"}}"#;
+    let proof = r#"{"error":"pop_signature_required"}"#;
     let denial = r#"{"error":"general_error"}"#;
     for (status, content_type, body, reason) in [
         (403, html, page, FANBOX_ENVIRONMENT_BLOCKED),
         (403, json, key, FANBOX_SESSION_KEY_REQUIRED),
+        (403, json, proof, FANBOX_SESSION_PROOF_REQUIRED),
         (403, json, denial, ""),
         (403, json, "", ""),
         (403, html, "<html><title>Forbidden</title></html>", ""),

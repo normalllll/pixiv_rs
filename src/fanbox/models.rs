@@ -197,3 +197,10 @@ pub struct FanboxSupport {
     pub fan_card_url: Option<String>,
     pub started_datetime: Option<String>,
 }
+
+/// The account a FANBOX session belongs to, as FANBOX itself says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FanboxAccount {
+    pub user_id: String,
+    pub name: String,
+}
